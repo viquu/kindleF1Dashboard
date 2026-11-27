@@ -2048,7 +2048,7 @@ def _draw_morning(d, data, font, text, cjk, ctext):
                458, 566, title_size=19, line_size=15, line_step=19)
 
     _status_bar(d, font, text, "MORNING BRIEFING · %s" % upd,
-                x0=22, x1=778, y=572, size=10)
+                x0=22, x1=778, y=566, size=11)
 
 
 def _draw_evening(d, data, font, text, cjk, ctext):
