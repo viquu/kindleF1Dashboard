@@ -10,9 +10,17 @@ are removed; everything else is byte-identical in effect.
 
 Safety:
 - The shebang and encoding cookie lines are kept verbatim.
-- A docstring that is the ONLY statement of a suite is replaced
-  with `pass` (dropping it would leave an empty suite, a syntax
-  error); all other docstrings are dropped with their newline.
+- A standalone string statement (docstring) is replaced with `pass`
+  (dropping it would leave an empty suite when it is the only
+  statement, a syntax error — and, worse, deleting a multi-line
+  string leaves a row gap that tokenize.untokenize fills with lone
+  backslash continuation lines, which the Kindle's Python 2.7 rejects
+  with IndentationError: expected an indented block).
+- Every token after a removed multi-line docstring has its row
+  numbers shifted down by the removed span, so untokenize never
+  sees a row gap and never emits a backslash line. The original source
+  contains no genuine backslash line continuations (verified 2026-11-29),
+  so a minified file must contain no line ending in a backslash at all.
 - Real strings (assignments, expressions, format strings) are
   never touched: a string is only stripped when it stands alone
   as a statement.
@@ -35,6 +43,15 @@ def _significant(tokens):
             if t.type not in (tokenize.NL, tokenize.COMMENT, tokenize.ENCODING)]
 
 
+def _shift(tok, shift):
+    """Return tok with start/end rows moved down by shift (cols kept)."""
+    if shift == 0:
+        return tok
+    (sr, sc), (er, ec) = tok.start, tok.end
+    return tokenize.TokenInfo(tok.type, tok.string,
+                              (sr - shift, sc), (er - shift, ec), tok.line)
+
+
 def minify(source):
     lines = source.splitlines(keepends=True)
     header = []
@@ -53,6 +70,7 @@ def minify(source):
     sig_index = {id(t): i for i, t in enumerate(sig)}
 
     out = []
+    shift = 0  # rows removed so far by dropped multi-line docstrings
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -68,22 +86,23 @@ def minify(source):
                                           tokenize.DEDENT)) \
                 and nxt is not None and nxt.type == tokenize.NEWLINE
             if standalone:
-                sole = prev is not None and prev.type == tokenize.INDENT \
-                    and nxt is not None and nxt.type == tokenize.DEDENT
-                if sole:
-                    # Only statement of the suite: keep a `pass` so the
-                    # suite is not left empty (syntax error).
-                    out.append(tokenize.TokenInfo(
-                        tokenize.NAME, "pass", tok.start, tok.end, tok.line))
-                # else: drop the STRING token and its NEWLINE below.
-                if not sole:
-                    i += 1  # drop STRING
-                    if i < len(tokens) and tokens[i].type == tokenize.NEWLINE:
-                        i += 1  # drop its NEWLINE too
-                    continue
-                i += 1
+                # Replace with `pass` (a no-op like the string statement)
+                # and move its NEWLINE up to the same row, then shift
+                # every later token down by the removed span. Without
+                # the shift, untokenize fills the row gap with lone
+                # `\` lines, which Python 2.7 rejects.
+                span = tok.end[0] - tok.start[0]
+                row, col = tok.start[0] - shift, tok.start[1]
+                out.append(tokenize.TokenInfo(
+                    tokenize.NAME, "pass", (row, col), (row, col + 4),
+                    tok.line))
+                out.append(tokenize.TokenInfo(
+                    tokenize.NEWLINE, "\n", (row, col + 4), (row, col + 5),
+                    "\n"))
+                shift += span
+                i += 2  # drop STRING and its NEWLINE
                 continue
-        out.append(tok)
+        out.append(_shift(tok, shift))
         i += 1
 
     code = "".join(header) + tokenize.untokenize(out)
