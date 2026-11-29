@@ -150,14 +150,19 @@ CLOUD_URL = "http://149.118.42.190:8080/f1/latest.png"
 # 速度约 2-3KB/s,32KB 的图要 ~16s;90s 预算容得下一次长卡顿,加一次
 # 重试后基本能覆盖观测到的失败模式,比 25s 时的"卡一次就丢一轮"稳得多。
 PULL_TIMEOUT = 90  # 下载成图(~100KB,常显图约 32KB)的宽限秒数
-# 自更新代码下载(精简后 ~153KB)的宽限秒数。2026-11-23 22:12 实测:22:12 的
+# 自更新代码下载的宽限秒数(整包回退用)。2026-11-23 22:12 实测:22:12 的
 # update_code 拿到 155365/166239 字节(93.5%)后 60s 超时断开;166KB
 # 按 ~2KB/s 要 ~83s。2026-11-29 15:30 又断一次:210KB 下载 3 分半后
 # 180s 无数据超时——链路会整段卡住,单次超时再长也只赌一次不断线。
-# 所以 300s 宽限 + 下方下载重试 3 次(每次新建连接):重试才是不怕卡住
-# 的办法,宽限只是让每次尝试有足够时间跑完。2MB 上限与验签/sha/编译/
-# 烟测门不变(见 _check_self_update)。
+# 2026-11-29 晚改成分块下载(见 CODE_CHUNK_* 与 _download_code):
+# 每 32KB 一块、各带 Range 头单独请求,每块 60s 超时、失败重试两次,
+# 卡住只丢当前块;本常量只留给不支持 Range 的服务器整包回退用。
+# 2MB 上限与验签/sha/编译/烟测门不变(见 _check_self_update)。
 CODE_DOWNLOAD_TIMEOUT = 300
+# 分块下载:每块字节数与每块超时。32KB 按 ~2KB/s 约 16s,60s 给近 4 倍
+# 余量;157KB 文件共 5 块,每块失败重试两次(新建连接,间隔 2s)。
+CODE_CHUNK_BYTES = 32768
+CODE_CHUNK_TIMEOUT = 60
 AUTO_SLEEP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_sleep")
 
 
@@ -3578,11 +3583,125 @@ def _poll_and_execute_command():
     return res
 
 
+def _parse_content_range_total(crange):
+    """从 Content-Range 头取总长,如 "bytes 0-32767/157179" -> 157179。
+    解析不出返回 None。"""
+    try:
+        return int(str(crange).rsplit("/", 1)[1])
+    except Exception:
+        return None
+
+
+def _fetch_range(url, start, end):
+    """取一个 Range 块(bytes=start-end),60s 超时、失败重试两次(新建连接,
+    间隔 2s)。成功返回恰好 end-start+1 字节,失败返回 None。"""
+    want = end - start + 1
+    for attempt in (1, 2, 3):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "f1dash-telemetry/1.0",
+                "Range": "bytes=%d-%d" % (start, end)})
+            with urllib.request.urlopen(req, timeout=CODE_CHUNK_TIMEOUT) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 206:
+                    log("self-update: chunk %d status %s" % (start, status))
+                else:
+                    body = resp.read(want + 1)
+                    if len(body) == want:
+                        return body
+                    log("self-update: chunk %d short (%d/%d bytes)"
+                        % (start, len(body), want))
+        except Exception as exc:
+            log("self-update: chunk %d attempt %d failed: %r"
+                % (start, attempt, exc))
+        if attempt < 3:
+            time.sleep(2)
+    return None
+
+
+def _download_whole(url):
+    """整包下载(老行为):300s 超时、失败重试两次。只在服务器不支持
+    Range(首块回 200)时用;nginx 静态文件原生支持 Range,正常走分块。"""
+    for attempt in (1, 2, 3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "f1dash-telemetry/1.0"})
+            with urllib.request.urlopen(req, timeout=CODE_DOWNLOAD_TIMEOUT) as resp:
+                return resp.read(2 * 1024 * 1024 + 1)
+        except Exception as exc:
+            log("self-update: download attempt %d failed: %r" % (attempt, exc))
+            if attempt < 3:
+                time.sleep(2)
+    return None
+
+
+def _download_code(url):
+    """分块断点续传下载代码文件:每 32KB 一块、各带 Range 头单独请求。
+    2026-11-29 的教训:单次整包下载在 Kindle 链路上是赌博——15:30 那轮
+    210KB 传 3 分半后 180s 无数据超时;17:00 那轮甚至连请求都没到服务
+    器。切成 5 块后,卡住只丢当前块,每块独立重试两次;总长自首块的
+    Content-Range 取,收完核对总字节数(sha 门在调用方另验)。
+    服务器不支持 Range(首块回 200)时退回整包读。成功返回完整字节串,
+    失败返回 None。"""
+    parts = None
+    total = None
+    start = 0
+    for attempt in (1, 2, 3):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "f1dash-telemetry/1.0",
+                "Range": "bytes=0-%d" % (CODE_CHUNK_BYTES - 1)})
+            with urllib.request.urlopen(req, timeout=CODE_CHUNK_TIMEOUT) as resp:
+                status = getattr(resp, "status", 200)
+                if status == 206:
+                    crange = ""
+                    try:
+                        crange = resp.getheader("Content-Range") or ""
+                    except Exception:
+                        pass
+                    total = _parse_content_range_total(crange)
+                    if total is None or total > 2 * 1024 * 1024:
+                        log("self-update: bad Content-Range %r, abort" % (crange,))
+                        return None
+                    first = resp.read(CODE_CHUNK_BYTES + 1)
+                    if len(first) > CODE_CHUNK_BYTES:
+                        log("self-update: first chunk oversize, abort")
+                        return None
+                    parts = [first]
+                    start = len(first)
+                    break
+                if status == 200:
+                    return _download_whole(url)
+                log("self-update: first chunk status %s, abort" % (status,))
+                return None
+        except Exception as exc:
+            log("self-update: first chunk attempt %d failed: %r" % (attempt, exc))
+            if attempt == 3:
+                return None
+            time.sleep(2)
+    if parts is None:
+        return None
+    while start < total:
+        end = min(start + CODE_CHUNK_BYTES - 1, total - 1)
+        chunk = _fetch_range(url, start, end)
+        if chunk is None:
+            log("self-update: chunk %d failed after 3 attempts" % start)
+            return None
+        parts.append(chunk)
+        start += len(chunk)
+    blob = b"".join(parts)
+    if len(blob) != total:
+        log("self-update: incomplete download (%d/%d bytes)" % (len(blob), total))
+        return None
+    return blob
+
+
 def _check_self_update(allow_restart=True, on_before_restart=None,
                        explicit=False):
     """自更新:清单 sha 与本地不一致时,下载→验签→验 sha→py_compile→import 烟测→
     备份(.bak)→原子替换→重启守护。任一步失败保留旧代码,只记日志,并把原因
-    记到 _LAST_UPDATE_ERROR(供 update_code 指令带回)。
+    记到 _LAST_UPDATE_ERROR(供 update_code 指令带回)。下载是分块断点续传
+    (见 _download_code):每 32KB 一块、各带 Range 头,每块 60s 超时、失败
+    重试两次;服务器不支持 Range 时退回整包读。
 
     验签是第一道门,而且是唯一防中间人/Oracle 被黑的门:签名是对文件字节
     的 Ed25519 签名,私钥只在 Muse 的 VM 上;清单缺签名、签名损坏、验签
@@ -3626,23 +3745,9 @@ def _check_self_update(allow_restart=True, on_before_restart=None,
         return False
     url = manifest.get("url") or SELF_UPDATE_URL
     log("self-update: %s -> %s" % ((cur or "")[:8], want_sha[:8]))
-    blob = None
-    for attempt in (1, 2, 3):
-        # 每次尝试新建连接:Kindle 链路会整段卡住(2026-11-29:一次下载
-        # 3 分半后 180s 无数据超时),单次连接赌不断线不如重连再试;
-        # pull_image 同款做法(失败重试一次)在这里是重试两次。
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "f1dash-telemetry/1.0"})
-            with urllib.request.urlopen(req, timeout=CODE_DOWNLOAD_TIMEOUT) as resp:
-                blob = resp.read(2 * 1024 * 1024 + 1)
-            break
-        except Exception as exc:
-            log("self-update: download attempt %d failed: %r" % (attempt, exc))
-            blob = None
-            if attempt < 3:
-                time.sleep(2)
+    blob = _download_code(url)
     if blob is None:
-        log("self-update: download failed after 3 attempts")
+        log("self-update: download failed")
         _LAST_UPDATE_ERROR = "download failed"
         return False
     if len(blob) > 2 * 1024 * 1024:
