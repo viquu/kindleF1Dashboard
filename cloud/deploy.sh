@@ -97,10 +97,15 @@ echo "==> 自更新发布件(Kindle 下一轮自检用;不碰生产渲染代码)
 # Muse 的 VM 上,Ken 的 Mac 不参与签名——没有私钥的机器上跑这一步会直接
 # 失败退出,绝不发无签名版本,因为 Kindle 会以 bad_signature 拒绝它)。
 # command.json 只在缺失时建初始文件,已有指令绝不覆盖。
+# 发布的是精简版(cloud/minify.py 去注释/文档字符串,行为不变):
+# Kindle 链路会整段卡住(2026-11-29:210KB 下载 3 分半后超时),
+# 精简到 ~153KB 才回得到 2026-11-27 成功装过的 166KB 量级;
+# 云端渲染仍用上面同步的完整源码,不走精简版。
 REV=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-python3 cloud/sign_release.py --in kindle/f1dash.py \
+python3 cloud/minify.py --in kindle/f1dash.py --out /tmp/f1dash.min.py
+python3 cloud/sign_release.py --in /tmp/f1dash.min.py \
   --out /tmp/f1dash.version.json --version "$REV"
-rsync -q -e "$RSYNC_SSH" kindle/f1dash.py "$HOST:$DIR/out/f1dash.py"
+rsync -q -e "$RSYNC_SSH" /tmp/f1dash.min.py "$HOST:$DIR/out/f1dash.py"
 rsync -q -e "$RSYNC_SSH" /tmp/f1dash.version.json "$HOST:$DIR/out/f1dash.version.json"
 $SSH "$HOST" "test -f $DIR/out/command.json || printf '%s' '{\"id\": 0, \"action\": \"none\"}' > $DIR/out/command.json && \
   chmod 644 $DIR/out/f1dash.py $DIR/out/f1dash.version.json $DIR/out/command.json && \

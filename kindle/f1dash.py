@@ -150,11 +150,14 @@ CLOUD_URL = "http://149.118.42.190:8080/f1/latest.png"
 # 速度约 2-3KB/s,32KB 的图要 ~16s;90s 预算容得下一次长卡顿,加一次
 # 重试后基本能覆盖观测到的失败模式,比 25s 时的"卡一次就丢一轮"稳得多。
 PULL_TIMEOUT = 90  # 下载成图(~100KB,常显图约 32KB)的宽限秒数
-# 自更新代码下载(~166KB)的宽限秒数。2026-11-23 22:12 实测:22:12 的
+# 自更新代码下载(精简后 ~153KB)的宽限秒数。2026-11-23 22:12 实测:22:12 的
 # update_code 拿到 155365/166239 字节(93.5%)后 60s 超时断开;166KB
-# 按 ~2KB/s 要 ~83s,180s 给 2 倍余量。2MB 上限与验签/sha/编译/烟测
-# 门不变(见 _check_self_update)。
-CODE_DOWNLOAD_TIMEOUT = 180
+# 按 ~2KB/s 要 ~83s。2026-11-29 15:30 又断一次:210KB 下载 3 分半后
+# 180s 无数据超时——链路会整段卡住,单次超时再长也只赌一次不断线。
+# 所以 300s 宽限 + 下方下载重试 3 次(每次新建连接):重试才是不怕卡住
+# 的办法,宽限只是让每次尝试有足够时间跑完。2MB 上限与验签/sha/编译/
+# 烟测门不变(见 _check_self_update)。
+CODE_DOWNLOAD_TIMEOUT = 300
 AUTO_SLEEP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto_sleep")
 
 
@@ -3623,17 +3626,28 @@ def _check_self_update(allow_restart=True, on_before_restart=None,
         return False
     url = manifest.get("url") or SELF_UPDATE_URL
     log("self-update: %s -> %s" % ((cur or "")[:8], want_sha[:8]))
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "f1dash-telemetry/1.0"})
-        with urllib.request.urlopen(req, timeout=CODE_DOWNLOAD_TIMEOUT) as resp:
-            blob = resp.read(2 * 1024 * 1024 + 1)
-        if len(blob) > 2 * 1024 * 1024:
-            log("self-update: download too large, abort")
-            _LAST_UPDATE_ERROR = "download too large"
-            return False
-    except Exception as exc:
-        log("self-update: download failed: %r" % exc)
+    blob = None
+    for attempt in (1, 2, 3):
+        # 每次尝试新建连接:Kindle 链路会整段卡住(2026-11-29:一次下载
+        # 3 分半后 180s 无数据超时),单次连接赌不断线不如重连再试;
+        # pull_image 同款做法(失败重试一次)在这里是重试两次。
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "f1dash-telemetry/1.0"})
+            with urllib.request.urlopen(req, timeout=CODE_DOWNLOAD_TIMEOUT) as resp:
+                blob = resp.read(2 * 1024 * 1024 + 1)
+            break
+        except Exception as exc:
+            log("self-update: download attempt %d failed: %r" % (attempt, exc))
+            blob = None
+            if attempt < 3:
+                time.sleep(2)
+    if blob is None:
+        log("self-update: download failed after 3 attempts")
         _LAST_UPDATE_ERROR = "download failed"
+        return False
+    if len(blob) > 2 * 1024 * 1024:
+        log("self-update: download too large, abort")
+        _LAST_UPDATE_ERROR = "download too large"
         return False
     # 签名门:清单里的 signature 是对刚下载到的文件字节的 Ed25519 签名
     # (与清单同主机、明文 HTTP 也无妨——伪造清单+文件仍过不了验签,因
