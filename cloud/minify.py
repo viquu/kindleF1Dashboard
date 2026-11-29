@@ -14,13 +14,18 @@ Safety:
   (dropping it would leave an empty suite when it is the only
   statement, a syntax error — and, worse, deleting a multi-line
   string leaves a row gap that tokenize.untokenize fills with lone
-  backslash continuation lines, which the Kindle's Python 2.7 rejects
-  with IndentationError: expected an indented block).
+  backslash continuation lines, which the Kindle's Python 3.9
+  rejects with IndentationError: expected an indented block).
 - Every token after a removed multi-line docstring has its row
   numbers shifted down by the removed span, so untokenize never
   sees a row gap and never emits a backslash line. The original source
   contains no genuine backslash line continuations (verified 2026-11-29),
   so a minified file must contain no line ending in a backslash at all.
+  (Correction 2026-11-29: the Kindle runs Python 3.9, not 2.7 — the
+  "Sorry:" prefix in the py_compile error is py_compile's own format
+  in Python 3 too, verified on the VM. The failure is a 3.9-vs-3.12
+  parser difference: 3.12's PEG parser tolerates the lone `\` lines,
+  3.9's old parser rejects them where an indented block is expected.)
 - Real strings (assignments, expressions, format strings) are
   never touched: a string is only stripped when it stands alone
   as a statement.
