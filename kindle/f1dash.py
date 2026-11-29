@@ -3007,8 +3007,10 @@ def current_ip():
 TELEMETRY_URL = "http://149.118.42.190:8080/api/telemetry"
 LOG_URL = "http://149.118.42.190:8080/api/log"
 COMMAND_URL = "http://149.118.42.190:8080/f1/command.json"
-SELF_UPDATE_MANIFEST_URL = "http://149.118.42.190:8080/f1/f1dash.version.json"
-SELF_UPDATE_URL = "http://149.118.42.190:8080/f1/f1dash.py"
+SELF_UPDATE_MANIFEST_URL = "http://149.118.42.190:8080/f1/f1dash-payload.version.json"
+SELF_UPDATE_URL = "http://149.118.42.190:8080/f1/f1dash-payload.py"
+BOOTSTRAP_MANIFEST_URL = "http://149.118.42.190:8080/f1/f1dash.version.json"
+BOOTSTRAP_URL = "http://149.118.42.190:8080/f1/f1dash.py"
 LAST_COMMAND_FILE = "/mnt/us/f1dash/last_command.json"
 INTERVAL_OVERRIDE_FILE = "/mnt/us/f1dash/interval_override"
 MODE_FILE = "/mnt/us/f1dash/mode"  # 守护子模式:"alwayson" | "sleep"(远程 set_mode 写)
@@ -3501,7 +3503,12 @@ def _execute_command(cmd):
             if not want_sha:
                 return {"action": action, "ok": False, "updated": False,
                         "old_sha": cur, "reason": "manifest has no sha256"}
-            if cur == want_sha:
+            boot = os.path.join(os.path.dirname(local), "f1dash.py")
+            boot_cur = _sha256_file(boot)
+            boot_manifest = _http_json(BOOTSTRAP_MANIFEST_URL, timeout=15)
+            boot_want = (boot_manifest.get("sha256")
+                         if isinstance(boot_manifest, dict) else None)
+            if cur == want_sha and (boot_want is None or boot_cur == boot_want):
                 return {"action": action, "ok": True, "updated": False,
                         "old_sha": cur, "new_sha": want_sha,
                         "version": manifest.get("version"),
@@ -3695,18 +3702,152 @@ def _download_code(url):
     return blob
 
 
+def _update_one(manifest_url, local_path, url_default, chunked, smoke_attr,
+                allow_restart=True):
+    """更新一个文件(引导或 payload):取清单→下载→验签→验 sha→py_compile→
+    import 烟测→备份(.bak)→原子替换。返回 True=已替换(测试模式
+    allow_restart=False 时=校验通过、未替换),False=已是最新,None=失败
+    (_LAST_UPDATE_ERROR 已记原因)。
+
+    chunked=True 走分块断点续传(payload 约 160KB,Kindle 链路 2-3KB/s
+    且多秒卡顿,整包读是赌博);False 走整包读(引导约 13KB,小文件稳)。
+    smoke_attr 是 import 烟测要检查的属性(payload 是 SS_SIZE,引导是
+    None、只查 import 成功)。验签是第一道门,而且是唯一防中间人/Oracle
+    被黑的门:签名是对文件字节的 Ed25519 签名,私钥只在 Muse 的 VM 上;
+    清单缺签名、签名损坏、验签失败一律记 bad_signature 并拒绝,连 sha
+    都不比。已是最新版时在下载前就返回,不验签(没有新代码可装,也就
+    没有可伪造的东西)。
+    """
+    global _LAST_UPDATE_ERROR
+    manifest = _http_json(manifest_url, timeout=15)
+    if not isinstance(manifest, dict):
+        _LAST_UPDATE_ERROR = "manifest fetch failed"
+        return None
+    want_sha = manifest.get("sha256")
+    if not want_sha:
+        log("self-update: manifest has no sha256")
+        _LAST_UPDATE_ERROR = "manifest has no sha256"
+        return None
+    cur = _sha256_file(local_path)
+    if cur == want_sha:
+        return False
+    url = manifest.get("url") or url_default
+    log("self-update: %s %s -> %s" % (os.path.basename(local_path),
+                                      (cur or "")[:8], want_sha[:8]))
+    blob = _download_code(url) if chunked else _download_whole(url)
+    if blob is None:
+        log("self-update: download failed")
+        _LAST_UPDATE_ERROR = "download failed"
+        return None
+    if len(blob) > 2 * 1024 * 1024:
+        log("self-update: download too large, abort")
+        _LAST_UPDATE_ERROR = "download too large"
+        return None
+    sig_b64 = manifest.get("signature")
+    if not sig_b64:
+        log("self-update: manifest has no signature, abort")
+        _LAST_UPDATE_ERROR = "bad_signature"
+        return None
+    try:
+        sig = base64.b64decode(sig_b64, validate=True)
+    except Exception:
+        log("self-update: signature is not valid base64, abort")
+        _LAST_UPDATE_ERROR = "bad_signature"
+        return None
+    try:
+        pubkey = bytes.fromhex(SIGNING_PUBLIC_KEY_HEX)
+    except Exception:
+        pubkey = b""
+    if not _ed25519_verify(pubkey, blob, sig):
+        log("self-update: bad signature, abort")
+        _LAST_UPDATE_ERROR = "bad_signature"
+        return None
+    if hashlib.sha256(blob).hexdigest() != want_sha:
+        log("self-update: sha256 mismatch, abort")
+        _LAST_UPDATE_ERROR = "sha256 mismatch"
+        return None
+    new_path = local_path + ".new"
+    try:
+        with open(new_path, "wb") as f:
+            f.write(blob)
+        r = subprocess.run([sys.executable, "-m", "py_compile", new_path],
+                           capture_output=True, timeout=60)
+        if r.returncode != 0:
+            log("self-update: py_compile failed: %r" % (r.stderr[:100],))
+            os.remove(new_path)
+            _LAST_UPDATE_ERROR = "py_compile failed"
+            return None
+        # import 烟测:在隔离目录以 f1dash.py 名导入新文件(顶层只定义常量/导入,
+        # 不联网不碰硬件);失败同样丢弃。
+        test_dir = "/tmp/_upd_test"
+        try:
+            os.makedirs(test_dir, exist_ok=True)
+            shutil.copyfile(new_path, os.path.join(test_dir, "f1dash.py"))
+            if smoke_attr:
+                check = ("import sys; sys.path.insert(0, '/tmp/_upd_test');"
+                         "import f1dash; print('import ok', f1dash.%s)"
+                         % smoke_attr)
+            else:
+                check = ("import sys; sys.path.insert(0, '/tmp/_upd_test');"
+                         "import f1dash; print('import ok')")
+            r = subprocess.run([sys.executable, "-c", check],
+                               capture_output=True, timeout=60, cwd=test_dir)
+            if r.returncode != 0:
+                log("self-update: import smoke test failed: %r" % (r.stderr[:100],))
+                os.remove(new_path)
+                _LAST_UPDATE_ERROR = "import smoke test failed"
+                return None
+        finally:
+            shutil.rmtree(test_dir, ignore_errors=True)
+    except Exception as exc:
+        log("self-update: verify failed: %r" % exc)
+        try:
+            os.remove(new_path)
+        except Exception:
+            pass
+        _LAST_UPDATE_ERROR = "verify failed"
+        return None
+    if not allow_restart:
+        try:
+            os.remove(new_path)
+        except Exception:
+            pass
+        log("self-update: verified, restart deferred (test mode)")
+        return True
+    # 备份→原子替换(第二步失败把 .bak 搬回),写 marker。本地文件不存在时
+    # (引导被删过)直接装新文件,不当作失败。
+    bak = local_path + ".bak"
+    try:
+        if os.path.exists(local_path):
+            os.replace(local_path, bak)
+        try:
+            os.replace(new_path, local_path)
+        except Exception:
+            if os.path.exists(bak):
+                os.replace(bak, local_path)
+            raise
+        with open(local_path + ".update.json", "w") as f:
+            json.dump({"from": cur, "to": want_sha,
+                       "version": manifest.get("version"),
+                       "at": time.strftime("%Y-%m-%d %H:%M:%S",
+                                           time.gmtime(time.time() + 8 * 3600))}, f)
+    except Exception as exc:
+        log("self-update: replace failed: %r" % exc)
+        _LAST_UPDATE_ERROR = "replace failed"
+        return None
+    log("self-update: replaced %s -> %s" % ((cur or "")[:8], want_sha[:8]))
+    return True
+
+
 def _check_self_update(allow_restart=True, on_before_restart=None,
                        explicit=False):
-    """自更新:清单 sha 与本地不一致时,下载→验签→验 sha→py_compile→import 烟测→
-    备份(.bak)→原子替换→重启守护。任一步失败保留旧代码,只记日志,并把原因
-    记到 _LAST_UPDATE_ERROR(供 update_code 指令带回)。下载是分块断点续传
-    (见 _download_code):每 32KB 一块、各带 Range 头,每块 60s 超时、失败
-    重试两次;服务器不支持 Range 时退回整包读。
+    """自更新(双文件,2026-11-30 起):payload f1dash-payload.py + 引导 f1dash.py。
 
-    验签是第一道门,而且是唯一防中间人/Oracle 被黑的门:签名是对文件字节
-    的 Ed25519 签名,私钥只在 Muse 的 VM 上;清单缺签名、签名损坏、验签
-    失败一律记 bad_signature 并拒绝,连 sha 都不比。已是最新版时在下载前
-    就返回,不验签(没有新代码可装,也就没有可伪造的东西)。
+    payload 先行(分块断点续传,见 _download_code);引导随后(整包读,约
+    13KB,小文件稳)。任一文件已换就重启;两个都已是最新返回 False。
+    任一步失败保留旧代码,只记日志,并把原因记到 _LAST_UPDATE_ERROR
+    (供 update_code 指令带回)。引导更新失败不拖累 payload 更新(记一
+    笔日志,下次再试);payload 更新失败则直接返回。
 
     wifi_hold 存在时跳过(运维豁免)——只限自动检查(explicit=False)。
     显式更新(explicit=True,只来自 update_code 指令)不受 wifi_hold 阻挡:
@@ -3721,6 +3862,9 @@ def _check_self_update(allow_restart=True, on_before_restart=None,
     跑而直接退出。on_before_restart 在替换成功、exec 重启之前调用一次:
     update_code 靠它在重启前把执行结果写进 last_command.json,否则 exec
     后本轮永远走不到 _post_telemetry,结果就丢了;自动检查路径不传它。
+    重启经引导(f1dash.py)而不是 payload 自身:进程 cmdline 保持
+    "... f1dash.py alwayson",KUAL 脚本的 pidfile 检查、pkill、
+    deploy.sh 全都不用改;引导启动时再把关 payload(已是最新就直接跑)。
     """
     global _LAST_UPDATE_ERROR
     _LAST_UPDATE_ERROR = None
@@ -3730,120 +3874,29 @@ def _check_self_update(allow_restart=True, on_before_restart=None,
     if os.path.exists(WIFI_HOLD_FLAG):
         # 显式更新:照常进行,只记一笔日志(见本函数 docstring 的说明)。
         log("self-update: proceeding despite wifi_hold (explicit update_code)")
-    manifest = _http_json(SELF_UPDATE_MANIFEST_URL, timeout=15)
-    if not isinstance(manifest, dict):
-        _LAST_UPDATE_ERROR = "manifest fetch failed"
-        return False
-    want_sha = manifest.get("sha256")
-    if not want_sha:
-        log("self-update: manifest has no sha256")
-        _LAST_UPDATE_ERROR = "manifest has no sha256"
-        return False
     local = os.path.abspath(__file__)
-    cur = _sha256_file(local)
-    if cur == want_sha:
+    boot = os.path.join(os.path.dirname(local), "f1dash.py")
+    res = _update_one(SELF_UPDATE_MANIFEST_URL, local, SELF_UPDATE_URL,
+                      chunked=True, smoke_attr="SS_SIZE",
+                      allow_restart=allow_restart)
+    if res is None:
         return False
-    url = manifest.get("url") or SELF_UPDATE_URL
-    log("self-update: %s -> %s" % ((cur or "")[:8], want_sha[:8]))
-    blob = _download_code(url)
-    if blob is None:
-        log("self-update: download failed")
-        _LAST_UPDATE_ERROR = "download failed"
-        return False
-    if len(blob) > 2 * 1024 * 1024:
-        log("self-update: download too large, abort")
-        _LAST_UPDATE_ERROR = "download too large"
-        return False
-    # 签名门:清单里的 signature 是对刚下载到的文件字节的 Ed25519 签名
-    # (与清单同主机、明文 HTTP 也无妨——伪造清单+文件仍过不了验签,因
-    # 为签名私钥不在 Oracle 上)。缺失/损坏/验签失败一律拒绝,旧代码继续
-    # 跑,原因记 bad_signature(供 update_code 带回)。
-    sig_b64 = manifest.get("signature")
-    if not sig_b64:
-        log("self-update: manifest has no signature, abort")
-        _LAST_UPDATE_ERROR = "bad_signature"
-        return False
-    try:
-        sig = base64.b64decode(sig_b64, validate=True)
-    except Exception:
-        log("self-update: signature is not valid base64, abort")
-        _LAST_UPDATE_ERROR = "bad_signature"
-        return False
-    try:
-        pubkey = bytes.fromhex(SIGNING_PUBLIC_KEY_HEX)
-    except Exception:
-        pubkey = b""
-    if not _ed25519_verify(pubkey, blob, sig):
-        log("self-update: bad signature, abort")
-        _LAST_UPDATE_ERROR = "bad_signature"
-        return False
-    if hashlib.sha256(blob).hexdigest() != want_sha:
-        log("self-update: sha256 mismatch, abort")
-        _LAST_UPDATE_ERROR = "sha256 mismatch"
-        return False
-    new_path = local + ".new"
-    try:
-        with open(new_path, "wb") as f:
-            f.write(blob)
-        r = subprocess.run([sys.executable, "-m", "py_compile", new_path],
-                           capture_output=True, timeout=60)
-        if r.returncode != 0:
-            log("self-update: py_compile failed: %r" % (r.stderr[:100],))
-            os.remove(new_path)
-            _LAST_UPDATE_ERROR = "py_compile failed"
+    payload_updated = bool(res)
+    res_b = _update_one(BOOTSTRAP_MANIFEST_URL, boot, BOOTSTRAP_URL,
+                        chunked=False, smoke_attr=None,
+                        allow_restart=allow_restart)
+    if res_b is None:
+        if not payload_updated:
             return False
-        # import 烟测:在隔离目录以 f1dash.py 名导入新文件(顶层只定义常量/导入,
-        # 不联网不碰硬件);失败同样丢弃。
-        test_dir = "/tmp/_upd_test"
-        try:
-            os.makedirs(test_dir, exist_ok=True)
-            shutil.copyfile(new_path, os.path.join(test_dir, "f1dash.py"))
-            r = subprocess.run(
-                [sys.executable, "-c",
-                 "import sys; sys.path.insert(0, '/tmp/_upd_test');"
-                 "import f1dash; print('import ok', f1dash.SS_SIZE)"],
-                capture_output=True, timeout=60, cwd=test_dir)
-            if r.returncode != 0:
-                log("self-update: import smoke test failed: %r" % (r.stderr[:100],))
-                os.remove(new_path)
-                _LAST_UPDATE_ERROR = "import smoke test failed"
-                return False
-        finally:
-            shutil.rmtree(test_dir, ignore_errors=True)
-    except Exception as exc:
-        log("self-update: verify failed: %r" % exc)
-        try:
-            os.remove(new_path)
-        except Exception:
-            pass
-        _LAST_UPDATE_ERROR = "verify failed"
+        log("self-update: bootstrap update failed, keeping old bootstrap")
+        _LAST_UPDATE_ERROR = None
+    boot_updated = bool(res_b)
+    if not payload_updated and not boot_updated:
         return False
     if not allow_restart:
-        try:
-            os.remove(new_path)
-        except Exception:
-            pass
-        log("self-update: verified, restart deferred (test mode)")
         return True
-    # 备份→原子替换(第二步失败把 .bak 搬回),写 marker,删 pidfile 后 exec 重启。
-    bak = local + ".bak"
-    try:
-        os.replace(local, bak)
-        try:
-            os.replace(new_path, local)
-        except Exception:
-            os.replace(bak, local)
-            raise
-        with open(local + ".update.json", "w") as f:
-            json.dump({"from": cur, "to": want_sha,
-                       "version": manifest.get("version"),
-                       "at": time.strftime("%Y-%m-%d %H:%M:%S",
-                                           time.gmtime(time.time() + 8 * 3600))}, f)
-    except Exception as exc:
-        log("self-update: replace failed: %r" % exc)
-        _LAST_UPDATE_ERROR = "replace failed"
-        return False
-    log("self-update: replaced %s -> %s, restarting daemon" % ((cur or "")[:8], want_sha[:8]))
+    log("self-update: restarting daemon (payload=%s bootstrap=%s)"
+        % (payload_updated, boot_updated))
     if on_before_restart is not None:
         try:
             on_before_restart()
@@ -3853,9 +3906,9 @@ def _check_self_update(allow_restart=True, on_before_restart=None,
         os.remove("/var/run/f1dash_alwayson.pid")
     except Exception:
         pass
-    os.execv(sys.executable, [sys.executable, local] + sys.argv[1:])
+    target = boot if os.path.exists(boot) else local
+    os.execv(sys.executable, [sys.executable, target] + sys.argv[1:])
     return True
-
 
 def always_cycle():
     """一轮常显刷新:巡检 dropbear → Wi-Fi 硬开 → 拉图 → 图/电量有变才显示 → finally 保持开窗后硬关。

@@ -92,24 +92,32 @@ $SSH "$HOST" "sudo mv /tmp/f1dash-telemetry.service /etc/systemd/system/ && \
 $SSH "$HOST" "sudo nginx -t"
 
 echo "==> 自更新发布件(Kindle 下一轮自检用;不碰生产渲染代码)"
-# f1dash.py 与版本清单放到 nginx 静态目录:Kindle 按清单验签→验 sha 自检,
-# 不同才下载。清单由 cloud/sign_release.py 生成(Ed25519 签名,私钥只在
-# Muse 的 VM 上,Ken 的 Mac 不参与签名——没有私钥的机器上跑这一步会直接
-# 失败退出,绝不发无签名版本,因为 Kindle 会以 bad_signature 拒绝它)。
+# 两个发布件(2026-11-30 起,双文件自更新):
+#   引导 kindle/bootstrap.py -> out/f1dash.py + f1dash.version.json
+#   payload kindle/f1dash.py -> out/f1dash-payload.py + f1dash-payload.version.json
+# Kindle 到 Oracle 的链路只有约 2-3KB/s 且多秒卡顿,160KB 的 payload
+# 整包读四次全失败;引导精简后约 13KB,走老路一次就能装上,装上后由它
+# 分块断点续传取 payload(见 kindle/bootstrap.py 的头注释)。清单由
+# cloud/sign_release.py 生成(Ed25519 签名,私钥只在 Muse 的 VM 上,
+# Ken 的 Mac 不参与签名——没有私钥的机器上跑这一步会直接失败退出,
+# 绝不发无签名版本,因为 Kindle 会以 bad_signature 拒绝它)。
 # command.json 只在缺失时建初始文件,已有指令绝不覆盖。
-# 发布的是精简版(cloud/minify.py 去注释/文档字符串,行为不变):
-# Kindle 链路会整段卡住(2026-11-29:210KB 下载 3 分半后超时),
-# 精简到 ~153KB 才回得到 2026-11-27 成功装过的 166KB 量级;
+# 发布的是精简版(cloud/minify.py 去注释/文档字符串,行为不变);
 # 云端渲染仍用上面同步的完整源码,不走精简版。
 REV=$(git rev-parse HEAD 2>/dev/null || echo unknown)
-python3 cloud/minify.py --in kindle/f1dash.py --out /tmp/f1dash.min.py
-python3 cloud/sign_release.py --in /tmp/f1dash.min.py \
+python3 cloud/minify.py --in kindle/bootstrap.py --out /tmp/f1dash-boot.min.py
+python3 cloud/sign_release.py --in /tmp/f1dash-boot.min.py \
   --out /tmp/f1dash.version.json --version "$REV"
-rsync -q -e "$RSYNC_SSH" /tmp/f1dash.min.py "$HOST:$DIR/out/f1dash.py"
+python3 cloud/minify.py --in kindle/f1dash.py --out /tmp/f1dash-payload.min.py
+python3 cloud/sign_release.py --in /tmp/f1dash-payload.min.py \
+  --out /tmp/f1dash-payload.version.json --version "$REV"
+rsync -q -e "$RSYNC_SSH" /tmp/f1dash-boot.min.py "$HOST:$DIR/out/f1dash.py"
 rsync -q -e "$RSYNC_SSH" /tmp/f1dash.version.json "$HOST:$DIR/out/f1dash.version.json"
+rsync -q -e "$RSYNC_SSH" /tmp/f1dash-payload.min.py "$HOST:$DIR/out/f1dash-payload.py"
+rsync -q -e "$RSYNC_SSH" /tmp/f1dash-payload.version.json "$HOST:$DIR/out/f1dash-payload.version.json"
 $SSH "$HOST" "test -f $DIR/out/command.json || printf '%s' '{\"id\": 0, \"action\": \"none\"}' > $DIR/out/command.json && \
-  chmod 644 $DIR/out/f1dash.py $DIR/out/f1dash.version.json $DIR/out/command.json && \
-  ls -l $DIR/out/f1dash.py $DIR/out/f1dash.version.json $DIR/out/command.json"
+  chmod 644 $DIR/out/f1dash.py $DIR/out/f1dash.version.json $DIR/out/f1dash-payload.py $DIR/out/f1dash-payload.version.json $DIR/out/command.json && \
+  ls -l $DIR/out/f1dash.py $DIR/out/f1dash.version.json $DIR/out/f1dash-payload.py $DIR/out/f1dash-payload.version.json $DIR/out/command.json"
 
 echo "==> 完成。验证:"
 $SSH "$HOST" "systemctl list-timers f1dash-render.timer --no-pager | head -3; \
