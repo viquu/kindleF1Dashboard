@@ -57,6 +57,12 @@ CODE_DOWNLOAD_TIMEOUT = 300
 CODE_CHUNK_BYTES = 32768
 CODE_CHUNK_TIMEOUT = 60
 
+# SS_SIZE 只为旧版代码的 import 烟测存在:设备上旧版 _check_self_update
+# 的烟测是 import f1dash; print('import ok', f1dash.SS_SIZE),引导没有
+# 这个名字会在 2026-11-30 fix-06 那样以 import smoke test failed 被拒。
+# 引导本身不用它画图(画图是 payload 的事),值与 payload 的一致即可。
+SS_SIZE = (758, 1024)
+
 # --- 以下 log/_ed25519_verify/_sha256_file/_http_json/_parse_content_range_total/
 #     _fetch_range/_download_whole/_download_code 与 payload 的同名函数逐字
 #     相同(由脚本从 kindle/f1dash.py 抽取拼装,见仓库说明);改一处要两处一起改。
