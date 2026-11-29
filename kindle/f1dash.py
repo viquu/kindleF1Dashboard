@@ -2165,6 +2165,26 @@ def _weekend_dates(now_bj):
     return sat, sun, mon
 
 
+def _weekly_review_lines(br):
+    """本周回顾行列:只读 briefing.json 的 weekly/polymarket。
+
+    总资产不显示(Ken 2026-11-29,床头屏不放总资产);只显示本期盈亏
+    + 备注(如中证500周跌幅)+ 模拟盘本周盈亏。缺了留 TODO 占位。
+    """
+    br = br or {}
+    wk = br.get("weekly") or {}
+    lines = []
+    if wk.get("pnl") is not None:
+        lines.append("本期 %s%.2f"
+                     % ("+" if wk["pnl"] >= 0 else "", wk["pnl"]))
+    if wk.get("note"):
+        lines.append(wk["note"])
+    pm = br.get("polymarket") or {}
+    if pm.get("pnl"):
+        lines.append("模拟盘本周 %s" % pm["pnl"])
+    return lines or ["本周回顾待接入", "WEEKLY REVIEW NOT AVAILABLE"]
+
+
 def _draw_weekend(d, data, font, text, cjk, ctext):
     """周末屏 v3 横版(2026-11-27):页眉 / 周六周日两天天气并排 / 本周回顾 /
     周末比赛 + 下周一预告并排 / 状态栏。内容与竖版 v2 相同,只重排版式。"""
@@ -2181,16 +2201,19 @@ def _draw_weekend(d, data, font, text, cjk, ctext):
         date_str = time.strftime("%Y-%m-%d", day_gmt)
         day = _weather_day(data, date_str)
         cx = (x0 + x1) / 2
+        w = x1 - x0
         d.rectangle([fs(x0), fy(84), fs(x1) - 1, fy(270) - 1], outline=0, width=lw(2))
         ctext(cx, 92, "%s %d月%d日" % (label_cn, day_gmt.tm_mon, day_gmt.tm_mday),
               17, bold=True, anchor="ma")
         if not day:
             ctext(cx, 150, "天气暂无数据", 14, anchor="ma")
             return
-        text(x0 + 120, 122, "%d°–%d°" % (day["low"], day["high"]),
+        # 温度/图标/天气词按盒宽比例定位,半宽盒与全宽盒(周日单盒)都居中不偏。
+        text(x0 + w * 0.33, 122, "%d°–%d°" % (day["low"], day["high"]),
              font(True, 30), anchor="ma")
-        _draw_weather_icon(d, x0 + 190, 112, x0 + 310, 192, day.get("code"))
-        ctext(x0 + 250, 198, _wx_cn(day), 15, bold=True, anchor="ma")
+        _draw_weather_icon(d, x0 + w * 0.52, 112, x0 + w * 0.84, 192,
+                           day.get("code"))
+        ctext(x0 + w * 0.68, 198, _wx_cn(day), 15, bold=True, anchor="ma")
         sun_line = " · ".join([x for x in (
             ("降雨 %d%%" % day["pop"]),
             ("日出 %s" % day["sunrise"]) if day.get("sunrise") else None,
@@ -2200,26 +2223,21 @@ def _draw_weekend(d, data, font, text, cjk, ctext):
         if day["pop"] <= 20 and day.get("code") in (0, 1, 2, 3):
             ctext(cx, 244, "适合外出", 13, bold=True, anchor="ma")
 
-    _day_box(22, 390, sat, "周六")
-    _day_box(410, 778, sun, "周日")
+    # 周日时周六已过去:Open-Meteo 预报从当天起,周六根本没有数据,
+    # 占半张屏只显示“天气暂无数据”没有意义(Ken 2026-11-29)。周日只画
+    # 周日一个全宽盒;周五/周六两天都 relevant 时仍左右并排。
+    if now_bj.tm_wday == 6:
+        _day_box(22, 778, sun, "周日")
+    else:
+        _day_box(22, 390, sat, "周六")
+        _day_box(410, 778, sun, "周日")
 
     # 本周回顾 288–392:只读 briefing.json 的 weekly,缺了留 TODO 占位
+    # 总资产不显示(Ken 2026-11-29,床头屏不放总资产);只显示本期盈亏。
     _section_title(d, font, text, ctext, 288, "本周回顾", "WEEKLY REVIEW",
                    x0=22, x1=778)
     br = data.get("briefing") or {}
-    wk = br.get("weekly") or {}
-    lines = []
-    if wk.get("total") is not None and wk.get("pnl") is not None:
-        lines.append("总资产 ¥%s · 本期 %s%.2f"
-                     % ("{:,.2f}".format(wk["total"]),
-                        "+" if wk["pnl"] >= 0 else "", wk["pnl"]))
-    if wk.get("note"):
-        lines.append(wk["note"])
-    pm = br.get("polymarket") or {}
-    if pm.get("pnl"):
-        lines.append("模拟盘本周 %s" % pm["pnl"])
-    if not lines:
-        lines = ["本周回顾待接入", "WEEKLY REVIEW NOT AVAILABLE"]
+    lines = _weekly_review_lines(br)
     y = 324
     for s in lines[:3]:
         ctext(22, y, _cjk_ellipsize(d, cjk, s, 756, 15, bold=True), 15, bold=True)
@@ -2747,56 +2765,109 @@ def _badge_font(size_px):
     return ImageFont.load_default()
 
 
+def _is_landscape_briefing(img):
+    """758x1024 成图是不是横版床头屏(晨报/晚报/周末)?
+
+    横版屏的状态栏线(设计 y=566)在存盘的竖版文件里是一条位于画布
+    x=42 的连续竖线(y 100–950 全黑);竖版仪表盘/海报在该列只有约
+    0.69 是黑(盒边断续),实测 mock:晨报/晚报/周末 850/850,仪表盘
+    587/850。阈值取 800,留足余量。云端自 2026-11-27 起只出横版屏,
+    仪表盘已停用,此检测只为万一旧图还在时不画错方向。
+    """
+    if img.size != (758, 1024):
+        return False
+    px = img.load()
+    dark = sum(1 for y in range(100, 950) if px[42, y] < 64)
+    return dark > 800
+
+
+def _battery_patch(s, pct, width_ss, p):
+    """电量角标超采样 patch(白底,右对齐):电池图标(按百分比填充) +
+    "83% CHG  ~11d"。width_ss 为超采样宽,高固定 26 物理像素。"""
+    h_ss = BADGE_STRIP_H * p
+    patch = Image.new("L", (width_ss, h_ss), 255)
+    pd = ImageDraw.Draw(patch)
+    f = _badge_font(15 * p)
+    x_right = width_ss - 10 * p
+    pd.text((x_right, h_ss // 2), s, font=f, fill=0, anchor="rm")
+    tw = pd.textlength(s, font=f)
+    bh = 12 * p
+    bw = 22 * p
+    by = (h_ss - bh) // 2
+    bx = x_right - tw - 6 * p - bw - 4 * p   # 身体左缘:文字左缘 - 间隙 - 凸头 - 身宽
+    pd.rectangle([bx, by, bx + bw, by + bh], outline=0, width=p)
+    pd.rectangle([bx + bw + 2 * p, by + bh // 2 - 2 * p,
+                  bx + bw + 4 * p, by + bh // 2 + 2 * p], fill=0)
+    fw = max(p, round((bw - 4 * p) * max(0, min(100, pct)) / 100.0))
+    pd.rectangle([bx + 2 * p, by + 2 * p, bx + 2 * p + fw, by + bh - 2 * p], fill=0)
+    return patch
+
+
+def _low_battery_bar(work, pct, p):
+    """低电量警告条:黑底白字盖住页眉顶部,醒目优先于完整性。
+    work 须已是观看方向(横版屏先转回横版再画,竖版直接画)。"""
+    W = work.size[0]
+    bh2 = 34
+    bpatch = Image.new("L", (W * p, bh2 * p), 0)
+    bd = ImageDraw.Draw(bpatch)
+    bd.text((W * p // 2, bh2 * p // 2),
+            "LOW BATTERY %d%% - CONNECT CHARGER" % pct,
+            font=_badge_font(16 * p), fill=255, anchor="mm")
+    work.paste(bpatch.resize((W, bh2), Image.LANCZOS), (0, 0))
+
+
 def overlay_battery(src=SS_OUT, dst=ALWAYS_OUT, status=None):
-    """把电量角标叠加到干净成图副本并原子写 dst:底部白边画电池图标 + 百分比 +
+    """把电量角标叠加到干净成图副本并原子写 dst:电池图标 + 百分比 +
     实测外推续航,电量 <=LOW_BATT_PCT 另加顶部黑底警告条。
 
     干净源 src 恒为云端原图,叠加每轮从 src 重做,角标电量/续航始终是当刻值
     (拉图失败也一样)。局部 4x 超采样再 LANCZOS 缩回,平滑度与云端成图一致。
     status 供开发机预览注入假数据;读不到电量(sysfs 缺失)时不画角标返回 False。
+
+    横版屏(Ken 2026-11-29:竖版底边的角标横过来放是竖着的,很怪):云端
+    横版图是旋转 -90° 存的竖版文件,旧代码在竖版底边画的横条,横过来
+    看就成了右侧竖条、文字竖着。修法:先把图转回横版(rotate 90°),
+    在状态栏同一行右侧画角标(只盖右侧一小块,不盖左侧 "WEEKEND · 15:00"
+    和整条白边),再转回去。竖版仪表盘/海报仍走老路(底边整条)。
     """
     try:
         st = status if status is not None else battery_status()
         if not st or st.get("pct") is None:
             return False
         img = Image.open(src).convert("L")
-        W, H = img.size
         p = AA_SCALE
-
-        # 底部角标条(白边内右对齐):电池图标(按百分比填充) + "83% CHG  ~11d"
-        strip = BADGE_STRIP_H
-        patch = Image.new("L", (W * p, strip * p), 255)
-        pd = ImageDraw.Draw(patch)
         s = "%d%%" % st["pct"]
         if st.get("charging"):
             s += " CHG"
         days = _fmt_days(st.get("days"))
         if days:
             s += "  " + days
-        f = _badge_font(15 * p)
-        x_right = W * p - 10 * p
-        pd.text((x_right, strip * p // 2), s, font=f, fill=0, anchor="rm")
-        tw = pd.textlength(s, font=f)
-        bh = 12 * p
-        bw = 22 * p
-        by = (strip * p - bh) // 2
-        bx = x_right - tw - 6 * p - bw - 4 * p   # 身体左缘:文字左缘 - 间隙 - 凸头 - 身宽
-        pd.rectangle([bx, by, bx + bw, by + bh], outline=0, width=p)
-        pd.rectangle([bx + bw + 2 * p, by + bh // 2 - 2 * p,
-                      bx + bw + 4 * p, by + bh // 2 + 2 * p], fill=0)
-        fw = max(p, round((bw - 4 * p) * max(0, min(100, st["pct"])) / 100.0))
-        pd.rectangle([bx + 2 * p, by + 2 * p, bx + 2 * p + fw, by + bh - 2 * p], fill=0)
-        img.paste(patch.resize((W, strip), Image.LANCZOS), (0, H - strip))
 
-        # 低电量警告条:黑底白字盖住页眉顶部,醒目优先于完整性
-        if st["pct"] <= LOW_BATT_PCT:
-            bh2 = 34
-            bpatch = Image.new("L", (W * p, bh2 * p), 0)
-            bd = ImageDraw.Draw(bpatch)
-            bd.text((W * p // 2, bh2 * p // 2),
-                    "LOW BATTERY %d%% - CONNECT CHARGER" % st["pct"],
-                    font=_badge_font(16 * p), fill=255, anchor="mm")
-            img.paste(bpatch.resize((W, bh2), Image.LANCZOS), (0, 0))
+        if _is_landscape_briefing(img):
+            # 横版:转回 1024x758 观看方向再画角标
+            work = img.rotate(90, expand=True)
+            W, H = work.size
+            # 角标 patch 只盖右侧:宽 = 文字 + 图标 + 间隙 + 左右边距,
+            # 高 26px,中心对齐状态栏文字(画布 y≈732,即 top 719)。
+            f = _badge_font(15 * p)
+            meas = ImageDraw.Draw(Image.new("L", (1, 1)))
+            tw = meas.textlength(s, font=f)
+            w_ss = int(tw + 6 * p + 22 * p + 4 * p + 20 * p)
+            patch = _battery_patch(s, st["pct"], w_ss, p)
+            w_phys = w_ss // p
+            work.paste(patch.resize((w_phys, BADGE_STRIP_H), Image.LANCZOS),
+                       (W - 10 - w_phys, 719))
+            if st["pct"] <= LOW_BATT_PCT:
+                _low_battery_bar(work, st["pct"], p)
+            img = work.rotate(-90, expand=True)
+        else:
+            # 竖版:底边整条白边内右对齐(老行为不变)
+            W, H = img.size
+            patch = _battery_patch(s, st["pct"], W * p, p)
+            img.paste(patch.resize((W, BADGE_STRIP_H), Image.LANCZOS),
+                      (0, H - BADGE_STRIP_H))
+            if st["pct"] <= LOW_BATT_PCT:
+                _low_battery_bar(img, st["pct"], p)
 
         tmp = dst + ".tmp"
         img.save(tmp, format="PNG")   # tmp 后缀无扩展名,须显式指定格式
