@@ -24,8 +24,9 @@ Safety:
   (Correction 2026-11-29: the Kindle runs Python 3.9, not 2.7 — the
   "Sorry:" prefix in the py_compile error is py_compile's own format
   in Python 3 too, verified on the VM. The failure is a 3.9-vs-3.12
-  parser difference: 3.12's PEG parser tolerates the lone `\` lines,
-  3.9's old parser rejects them where an indented block is expected.)
+  parser difference: 3.12's PEG parser tolerates the lone backslash
+  lines, 3.9's old parser rejects them where an indented block is
+  expected.)
 - Real strings (assignments, expressions, format strings) are
   never touched: a string is only stripped when it stands alone
   as a statement.
