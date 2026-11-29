@@ -1717,14 +1717,15 @@ def _weather_day(data, date_str):
 def _brief_header(d, font, text, ctext, cjk, now_bj, title_en, upd_hhmm,
                   x0=28, x1=572, date_size=20, title_size=15, city_size=11,
                   small_size=11, div_y=78):
-    """床头屏页眉:左中文日期、右英文标题、第二行城市 + 更新时间,下划线。
+    """床头屏页眉:左中文日期、右英文标题、第二行城市,下划线。
 
+    更新时间只在底栏显示(2026-11-29 去重:页眉和底栏各写一次时间是
+    多余的;upd_hhmm 参数保留只为不改三处调用点,不再画出)。
     默认竖版坐标;横版传 x0=22、x1=778 与更大的字号。
     """
     ctext(x0, 22, _bj_date_cn(now_bj), date_size, bold=True)
     text(x1, 24, title_en, font(True, title_size), anchor="ra")
     text(x0, 52, "HANGZHOU", font(False, city_size))
-    ctext(x1, 52, "更新 %s" % upd_hhmm, small_size, anchor="ra")
     d.line([fs(x0), fy(div_y), fs(x1), fy(div_y)], fill=0, width=lw(2))
 
 
