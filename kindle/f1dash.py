@@ -2890,17 +2890,17 @@ def overlay_battery(src=SS_OUT, dst=ALWAYS_OUT, status=None):
 def _read_fb_geometry():
     """读帧缓冲几何:/sys/class/graphics/fb0 的 xres/yres/bits_per_pixel
     (+ 虚拟分辨率,供步长对齐)。返回 (geo_or_None, diag):diag 记录每个
-    文件的读到值/缺失情况、graphics 目录清单、fb0 是否存在及大小,供
-    失败时远程定位(2026-11-30 首张截图就卡在这里:sysfs 读不到)。"""
-    diag = {"files": {}, "dir": None, "fb0_size": None}
+    文件的读到值/缺失情况和 graphics 目录清单,供失败时远程定位。
+
+    实测(KPW1,2026-11-30):sysfs 里只有 bits_per_pixel(=8),没有
+    xres/yres/xres_virtual/yres_virtual——所以几何不能只靠 sysfs,
+    见 _screenshot 的字节数推断。另外 /dev/fb0 是字符设备,stat 的
+    大小恒为 0,绝不能用 getsize 判断(2026-11-30 fix-09 的教训)。"""
+    diag = {"files": {}, "dir": None}
     try:
         diag["dir"] = sorted(os.listdir(os.path.dirname(FB_SYSFS_DIR)))
     except Exception as exc:
         diag["dir"] = "list failed: %s" % repr(exc)[:40]
-    try:
-        diag["fb0_size"] = os.path.getsize(FB0_PATH)
-    except Exception as exc:
-        diag["fb0_size"] = "stat failed: %s" % repr(exc)[:40]
 
     def _sysfs_int(name):
         try:
@@ -2927,47 +2927,52 @@ def _screenshot():
     画面(不是刷新中途)。返回结果进 last_command.json,下轮遥测带回。
 
     只认 8bit 灰度帧缓冲(KPW1 实测):bpp 不对或字节数对不上几何直接
-    报错并把 sysfs 数值带回,绝不上传一张错位/花屏的图。sysfs 读不到
-    时退回 fb0 文件大小推断:758x1024x8 正好是 776192 字节,只有这个
-    尺寸才认(2026-11-30 首张截图的教训:设备上 sysfs 几何读不到,
-    但 fb0 文件本身在)。"""
+    报错并把 sysfs 数值带回,绝不上传一张错位/花屏的图。几何来源分
+    两档:sysfs 完整时用它;不完整时按实际读到的字节数推断 KPW1 已知
+    几何(758x1024x8 = 776192 字节,只有这个尺寸才认)。注意 /dev/fb0
+    是字符设备,stat 大小恒为 0——必须真读出字节再数,这是 fix-09
+    用 getsize 判断失败的教训(2026-11-30 09:35 重试原样报错,diag
+    显示 sysfs 只有 bits_per_pixel=8,没有 xres/yres,fb0_size=0)。"""
     geo, diag = _read_fb_geometry()
-    if geo is None:
-        # 退路:fb0 文件大小正好是 758x1024 字节时,按 KPW1 已知几何认。
-        if diag.get("fb0_size") == SS_SIZE[0] * SS_SIZE[1]:
-            geo = {"w": SS_SIZE[0], "h": SS_SIZE[1], "bpp": 8,
-                   "vw": SS_SIZE[0], "vh": SS_SIZE[1]}
-            log("screenshot: sysfs geometry unreadable, inferred "
-                "758x1024x8 from fb0 size; diag=%r" % (diag,))
-        else:
-            return {"action": "screenshot", "ok": False,
-                    "error": "cannot read fb geometry",
-                    "diag": diag}
-    if geo["bpp"] != 8:
-        return {"action": "screenshot", "ok": False,
-                "error": "unsupported bpp %s (want 8)" % geo["bpp"],
-                "fb": "%sx%sx%s" % (geo["w"], geo["h"], geo["bpp"]),
-                "diag": diag}
     try:
         with open(FB0_PATH, "rb") as f:
-            raw = f.read()
+            raw = f.read(8 * 1024 * 1024 + 1)
     except Exception as exc:
         return {"action": "screenshot", "ok": False,
                 "error": "fb0 read failed: %s" % repr(exc)[:60],
                 "diag": diag}
-    w, h, stride = geo["w"], geo["h"], geo["vw"]
-    if len(raw) == w * h:
+    diag["fb0_bytes"] = len(raw)
+    bpp = geo["bpp"] if geo else diag["files"].get("bits_per_pixel")
+    if not isinstance(bpp, int):
+        bpp = None
+    if bpp not in (None, 8):
+        return {"action": "screenshot", "ok": False,
+                "error": "unsupported bpp %s (want 8)" % bpp,
+                "diag": diag}
+    if geo is not None:
+        w, h, stride = geo["w"], geo["h"], geo["vw"]
+        if len(raw) == w * h:
+            img = Image.frombytes("L", (w, h), raw)
+        elif len(raw) >= stride * h and stride >= w:
+            # 虚拟宽度带步长填充:逐行取可见宽度,防止整图错位。
+            buf = bytearray()
+            for y in range(h):
+                buf += raw[y * stride:y * stride + w]
+            img = Image.frombytes("L", (w, h), bytes(buf))
+        else:
+            return {"action": "screenshot", "ok": False,
+                    "error": "fb0 size %d != %dx%d" % (len(raw), w, h),
+                    "fb": "%sx%sx%s" % (w, h, geo["bpp"]),
+                    "diag": diag}
+    elif len(raw) == SS_SIZE[0] * SS_SIZE[1]:
+        # sysfs 几何不完整,按字节数推断 KPW1 几何。
+        w, h = SS_SIZE
+        log("screenshot: sysfs geometry incomplete, inferred 758x1024x8 "
+            "from fb0 byte count; diag=%r" % (diag,))
         img = Image.frombytes("L", (w, h), raw)
-    elif len(raw) >= stride * h and stride >= w:
-        # 虚拟宽度带步长填充:逐行取可见宽度,防止整图错位。
-        buf = bytearray()
-        for y in range(h):
-            buf += raw[y * stride:y * stride + w]
-        img = Image.frombytes("L", (w, h), bytes(buf))
     else:
         return {"action": "screenshot", "ok": False,
-                "error": "fb0 size %d != %dx%d" % (len(raw), w, h),
-                "fb": "%sx%sx%s" % (w, h, geo["bpp"]),
+                "error": "cannot read fb geometry",
                 "diag": diag}
     # 转回横屏观看方向(与 overlay_battery 的横版处理同向),再存 PNG。
     img = img.rotate(90, expand=True)
@@ -2989,7 +2994,7 @@ def _screenshot():
     return {"action": "screenshot", "ok": True,
             "bytes": len(png), "sha256": sha[:12],
             "url": "http://149.118.42.190:8080/f1/screenshot.png",
-            "fb": "%sx%sx%s" % (w, h, geo["bpp"])}
+            "fb": "%sx%sx%s" % (w, h, bpp if bpp is not None else 8)}
 
 
 def _read_bytes(path):
