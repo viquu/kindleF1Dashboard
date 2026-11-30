@@ -2889,12 +2889,27 @@ def overlay_battery(src=SS_OUT, dst=ALWAYS_OUT, status=None):
 
 def _read_fb_geometry():
     """读帧缓冲几何:/sys/class/graphics/fb0 的 xres/yres/bits_per_pixel
-    (+ 虚拟分辨率,供步长对齐)。缺失/非法返回 None。"""
+    (+ 虚拟分辨率,供步长对齐)。返回 (geo_or_None, diag):diag 记录每个
+    文件的读到值/缺失情况、graphics 目录清单、fb0 是否存在及大小,供
+    失败时远程定位(2026-11-30 首张截图就卡在这里:sysfs 读不到)。"""
+    diag = {"files": {}, "dir": None, "fb0_size": None}
+    try:
+        diag["dir"] = sorted(os.listdir(os.path.dirname(FB_SYSFS_DIR)))
+    except Exception as exc:
+        diag["dir"] = "list failed: %s" % repr(exc)[:40]
+    try:
+        diag["fb0_size"] = os.path.getsize(FB0_PATH)
+    except Exception as exc:
+        diag["fb0_size"] = "stat failed: %s" % repr(exc)[:40]
+
     def _sysfs_int(name):
         try:
             with open(os.path.join(FB_SYSFS_DIR, name)) as f:
-                return int(f.read().strip())
-        except Exception:
+                v = int(f.read().strip())
+            diag["files"][name] = v
+            return v
+        except Exception as exc:
+            diag["files"][name] = "ERR %s" % repr(exc)[:40]
             return None
     w = _sysfs_int("xres")
     h = _sysfs_int("yres")
@@ -2902,8 +2917,8 @@ def _read_fb_geometry():
     vw = _sysfs_int("xres_virtual") or w
     vh = _sysfs_int("yres_virtual") or h
     if not w or not h or not bpp:
-        return None
-    return {"w": w, "h": h, "bpp": bpp, "vw": vw, "vh": vh}
+        return None, diag
+    return {"w": w, "h": h, "bpp": bpp, "vw": vw, "vh": vh}, diag
 
 
 def _screenshot():
@@ -2912,21 +2927,34 @@ def _screenshot():
     画面(不是刷新中途)。返回结果进 last_command.json,下轮遥测带回。
 
     只认 8bit 灰度帧缓冲(KPW1 实测):bpp 不对或字节数对不上几何直接
-    报错并把 sysfs 数值带回,绝不上传一张错位/花屏的图。"""
-    geo = _read_fb_geometry()
+    报错并把 sysfs 数值带回,绝不上传一张错位/花屏的图。sysfs 读不到
+    时退回 fb0 文件大小推断:758x1024x8 正好是 776192 字节,只有这个
+    尺寸才认(2026-11-30 首张截图的教训:设备上 sysfs 几何读不到,
+    但 fb0 文件本身在)。"""
+    geo, diag = _read_fb_geometry()
     if geo is None:
-        return {"action": "screenshot", "ok": False,
-                "error": "cannot read fb geometry"}
+        # 退路:fb0 文件大小正好是 758x1024 字节时,按 KPW1 已知几何认。
+        if diag.get("fb0_size") == SS_SIZE[0] * SS_SIZE[1]:
+            geo = {"w": SS_SIZE[0], "h": SS_SIZE[1], "bpp": 8,
+                   "vw": SS_SIZE[0], "vh": SS_SIZE[1]}
+            log("screenshot: sysfs geometry unreadable, inferred "
+                "758x1024x8 from fb0 size; diag=%r" % (diag,))
+        else:
+            return {"action": "screenshot", "ok": False,
+                    "error": "cannot read fb geometry",
+                    "diag": diag}
     if geo["bpp"] != 8:
         return {"action": "screenshot", "ok": False,
                 "error": "unsupported bpp %s (want 8)" % geo["bpp"],
-                "fb": "%sx%sx%s" % (geo["w"], geo["h"], geo["bpp"])}
+                "fb": "%sx%sx%s" % (geo["w"], geo["h"], geo["bpp"]),
+                "diag": diag}
     try:
         with open(FB0_PATH, "rb") as f:
             raw = f.read()
     except Exception as exc:
         return {"action": "screenshot", "ok": False,
-                "error": "fb0 read failed: %s" % repr(exc)[:60]}
+                "error": "fb0 read failed: %s" % repr(exc)[:60],
+                "diag": diag}
     w, h, stride = geo["w"], geo["h"], geo["vw"]
     if len(raw) == w * h:
         img = Image.frombytes("L", (w, h), raw)
@@ -2939,7 +2967,8 @@ def _screenshot():
     else:
         return {"action": "screenshot", "ok": False,
                 "error": "fb0 size %d != %dx%d" % (len(raw), w, h),
-                "fb": "%sx%sx%s" % (w, h, geo["bpp"])}
+                "fb": "%sx%sx%s" % (w, h, geo["bpp"]),
+                "diag": diag}
     # 转回横屏观看方向(与 overlay_battery 的横版处理同向),再存 PNG。
     img = img.rotate(90, expand=True)
     try:
