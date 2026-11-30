@@ -1957,15 +1957,60 @@ def _f1_box_lines(data):
     return lines or ["F1 数据暂无更新"]
 
 
+# 巴萨对手中文名:ESPN 给的是 shortDisplayName(常是简称,如 "Atlético"、"Betis"、
+# "Deportivo"),也可能是 displayName 全称。键统一小写去重音,两种都收;查不到
+# 原样返回,绝不编一个。中文用国内常用叫法(马竞/皇马/拉科鲁尼亚……),不是
+# 直译全称。2026-11-30 按 ESPN 当季实际对手核过一遍(短名→全名见注释)。
+_OPPONENT_CN = {
+    "atletico": "马竞", "atletico madrid": "马竞",
+    "real madrid": "皇马",
+    "athletic": "毕尔巴鄂", "athletic club": "毕尔巴鄂",
+    "athletic bilbao": "毕尔巴鄂",
+    "villarreal": "比利亚雷亚尔",
+    "real sociedad": "皇家社会",
+    "betis": "皇家贝蒂斯", "real betis": "皇家贝蒂斯",
+    "sevilla": "塞维利亚",
+    "valencia": "瓦伦西亚",
+    "getafe": "赫塔费",
+    "celta": "塞尔塔", "celta vigo": "塞尔塔",
+    "rayo": "巴列卡诺", "rayo vallecano": "巴列卡诺",
+    "osasuna": "奥萨苏纳",
+    "girona": "赫罗纳",
+    "mallorca": "马略卡",
+    "espanyol": "西班牙人",
+    "alaves": "阿拉维斯",
+    "las palmas": "拉斯帕尔马斯",
+    "leganes": "莱加内斯",
+    "real valladolid": "巴拉多利德", "valladolid": "巴拉多利德",
+    "deportivo": "拉科鲁尼亚", "deportivo la coruna": "拉科鲁尼亚",
+    "elche": "埃尔切",
+    "levante": "莱万特",
+    "racing": "桑坦德竞技", "racing santander": "桑坦德竞技",
+    "real oviedo": "奥维耶多", "oviedo": "奥维耶多",
+    "malaga": "马拉加",
+}
+_ACCENT_CN = str.maketrans("áéíóúñüàèìòùâêîôûäëïöüç",
+                           "aeiounuaeiouaeiouaeiouc")
+
+
+def _opponent_cn(name):
+    """ESPN 对手名 → 中文常用名;去重音+小写查表,查不到原样返回。"""
+    if not name:
+        return name
+    key = str(name).strip().lower().translate(_ACCENT_CN)
+    return _OPPONENT_CN.get(key, name)
+
+
 def _barca_last_line(b):
     """巴萨上一场:'上场 3-2 胜 Villarreal';缺比分只显示对手。"""
     if not b.get("last_opponent"):
         return None
     score = b.get("last_score")
+    opp = _opponent_cn(b["last_opponent"])
     if not score:
-        return "上场 vs %s" % b["last_opponent"]
+        return "上场 vs %s" % opp
     verb = {"W": "胜", "D": "平", "L": "负"}.get(b.get("last_result"), "vs")
-    return "上场 %s %s %s" % (score, verb, b["last_opponent"])
+    return "上场 %s %s %s" % (score, verb, opp)
 
 
 def _barca_box_lines(data):
@@ -1979,7 +2024,8 @@ def _barca_box_lines(data):
         # 批准版式写 "vs Deportivo"(主客场不进小盒,周末屏比赛行保留 venue)
         when = (_cn_date(b["next_date"]) if b.get("next_date")
                 else _cn_when(b.get("when")))
-        lines.append("下场 vs %s %s" % (b["opponent"], when or ""))
+        lines.append("下场 vs %s %s" % (_opponent_cn(b["opponent"]),
+                                        when or ""))
     if b.get("rank") and b.get("points") is not None:
         rank = re.sub(r"(st|nd|rd|th)$", "", str(b["rank"]))
         lines.append("联赛第%s • %d 分" % (rank, b["points"]))
@@ -2116,7 +2162,8 @@ def _draw_evening(d, data, font, text, cjk, ctext):
         lines.append("模拟盘 %s · 现金 %s" % (pm["pnl"], pm["cash"]))
     b = data.get("barca") or {}
     if b.get("opponent") and b.get("when"):
-        lines.append("巴萨今晚 %s %s" % (b["when"], b["opponent"]))
+        lines.append("巴萨今晚 %s %s" % (b["when"],
+                                        _opponent_cn(b["opponent"])))
     if not lines:
         lines = ["收盘数据待接入", "CLOSE DATA NOT AVAILABLE"]
     y = 139
@@ -2271,7 +2318,8 @@ def _draw_weekend(d, data, font, text, cjk, ctext):
         when = (_cn_date(b["next_date"]) if b.get("next_date")
                 else _cn_when(b.get("when")))
         mlines.append("巴萨下场 %s %s %s" % (b.get("venue") or "vs",
-                                            b["opponent"], when or ""))
+                                            _opponent_cn(b["opponent"]),
+                                            when or ""))
     if t.get("repo"):
         mlines.append("Trending #1 %s" % t["repo"])
     y = 440
