@@ -2892,10 +2892,14 @@ def _read_fb_geometry():
     (+ 虚拟分辨率,供步长对齐)。返回 (geo_or_None, diag):diag 记录每个
     文件的读到值/缺失情况和 graphics 目录清单,供失败时远程定位。
 
-    实测(KPW1,2026-11-30):sysfs 里只有 bits_per_pixel(=8),没有
-    xres/yres/xres_virtual/yres_virtual——所以几何不能只靠 sysfs,
-    见 _screenshot 的字节数推断。另外 /dev/fb0 是字符设备,stat 的
-    大小恒为 0,绝不能用 getsize 判断(2026-11-30 fix-09 的教训)。"""
+    实测(KPW1):sysfs 里只有 bits_per_pixel(=8),没有 xres/yres/
+    xres_virtual/yres_virtual;但有 virtual_size(虚拟尺寸,如
+    "768,6144")和 pan(当前显示偏移,如 "0,0")可供推断。/dev/fb0 是
+    字符设备,stat 的大小恒为 0,绝不能用 getsize 判断(2026-11-30
+    fix-09 的教训)。2026-11-30 10:00 又一个实测:真读 fb0 得到
+    4718592 字节 = 768x1024x6——帧缓冲比屏幕大,每行 768 字节步长
+    (758 可见 + 10 填充,16 字节对齐),共 6 帧缓冲,显示的是第 1 帧
+    (pan 偏移 0;否则 eips 写 0 偏移屏就不会变,但屏每轮都在变)。"""
     diag = {"files": {}, "dir": None}
     try:
         diag["dir"] = sorted(os.listdir(os.path.dirname(FB_SYSFS_DIR)))
@@ -2911,14 +2915,43 @@ def _read_fb_geometry():
         except Exception as exc:
             diag["files"][name] = "ERR %s" % repr(exc)[:40]
             return None
+
+    def _sysfs_text(name):
+        try:
+            with open(os.path.join(FB_SYSFS_DIR, name)) as f:
+                v = f.read().strip()
+            diag["files"][name] = v
+            return v
+        except Exception as exc:
+            diag["files"][name] = "ERR %s" % repr(exc)[:40]
+            return None
     w = _sysfs_int("xres")
     h = _sysfs_int("yres")
     bpp = _sysfs_int("bits_per_pixel")
     vw = _sysfs_int("xres_virtual") or w
     vh = _sysfs_int("yres_virtual") or h
+    # 虚拟尺寸 "768,6144" 和当前偏移 "0,1024":KPW1 上 xres/yres 缺失
+    # 时的几何来源;pan 告诉显示的是第几帧缓冲。
+    vs = _sysfs_text("virtual_size")
+    if vs:
+        try:
+            a, b = vs.split(",")
+            vw, vh = int(a), int(b)
+        except Exception:
+            pass
+    pan = _sysfs_text("pan")
+    pan_x, pan_y = 0, 0
+    if pan:
+        try:
+            a, b = pan.split(",")
+            pan_x, pan_y = int(a), int(b)
+        except Exception:
+            pass
+    _sysfs_text("mode")
     if not w or not h or not bpp:
         return None, diag
-    return {"w": w, "h": h, "bpp": bpp, "vw": vw, "vh": vh}, diag
+    return {"w": w, "h": h, "bpp": bpp, "vw": vw, "vh": vh,
+            "pan_x": pan_x, "pan_y": pan_y}, diag
 
 
 def _screenshot():
@@ -2928,11 +2961,12 @@ def _screenshot():
 
     只认 8bit 灰度帧缓冲(KPW1 实测):bpp 不对或字节数对不上几何直接
     报错并把 sysfs 数值带回,绝不上传一张错位/花屏的图。几何来源分
-    两档:sysfs 完整时用它;不完整时按实际读到的字节数推断 KPW1 已知
-    几何(758x1024x8 = 776192 字节,只有这个尺寸才认)。注意 /dev/fb0
-    是字符设备,stat 大小恒为 0——必须真读出字节再数,这是 fix-09
-    用 getsize 判断失败的教训(2026-11-30 09:35 重试原样报错,diag
-    显示 sysfs 只有 bits_per_pixel=8,没有 xres/yres,fb0_size=0)。"""
+    三档:sysfs 完整时用它;不完整时按实际读到的字节数推断——776192
+    字节是单帧 758x1024,4718592 字节是 KPW1 的 6 帧缓冲(每行 768
+    步长,取 pan 偏移指定的那帧,默认第 1 帧)。注意 /dev/fb0 是字符
+    设备,stat 大小恒为 0——必须真读出字节再数,这是 fix-09 用
+    getsize 判断失败的教训(2026-11-30 09:35);10:00 又证实真读出
+    的是 4718592 字节,不是 776192。"""
     geo, diag = _read_fb_geometry()
     try:
         with open(FB0_PATH, "rb") as f:
@@ -2950,26 +2984,46 @@ def _screenshot():
                 "error": "unsupported bpp %s (want 8)" % bpp,
                 "diag": diag}
     if geo is not None:
+        # sysfs 几何完整(其它机型):按虚拟宽度取行,pan 偏移算上。
         w, h, stride = geo["w"], geo["h"], geo["vw"]
-        if len(raw) == w * h:
-            img = Image.frombytes("L", (w, h), raw)
-        elif len(raw) >= stride * h and stride >= w:
-            # 虚拟宽度带步长填充:逐行取可见宽度,防止整图错位。
+        off = geo.get("pan_y", 0) * stride + geo.get("pan_x", 0)
+        if len(raw) >= off + stride * h and stride >= w:
             buf = bytearray()
             for y in range(h):
-                buf += raw[y * stride:y * stride + w]
+                buf += raw[off + y * stride:off + y * stride + w]
             img = Image.frombytes("L", (w, h), bytes(buf))
+            layout = "%dx%d stride %d off %d" % (w, h, stride, off)
         else:
             return {"action": "screenshot", "ok": False,
                     "error": "fb0 size %d != %dx%d" % (len(raw), w, h),
                     "fb": "%sx%sx%s" % (w, h, geo["bpp"]),
                     "diag": diag}
     elif len(raw) == SS_SIZE[0] * SS_SIZE[1]:
-        # sysfs 几何不完整,按字节数推断 KPW1 几何。
+        # 单帧无填充。
         w, h = SS_SIZE
-        log("screenshot: sysfs geometry incomplete, inferred 758x1024x8 "
-            "from fb0 byte count; diag=%r" % (diag,))
         img = Image.frombytes("L", (w, h), raw)
+        layout = "758x1024 stride 758 off 0"
+    elif len(raw) == 768 * SS_SIZE[1] * 6:
+        # KPW1 实测:6 帧缓冲,每行 768 步长(758 可见 + 10 填充)。
+        # 显示第 1 帧(pan 0);若 sysfs 读到 pan 偏移,按它取对应帧。
+        w, h, stride = SS_SIZE[0], SS_SIZE[1], 768
+        pan_y = 0
+        pan = diag.get("files", {}).get("pan")
+        if isinstance(pan, str) and "," in pan:
+            try:
+                pan_y = int(pan.split(",")[1])
+            except Exception:
+                pan_y = 0
+        off = pan_y * stride
+        if len(raw) < off + stride * h:
+            off = 0
+        buf = bytearray()
+        for y in range(h):
+            buf += raw[off + y * stride:off + y * stride + w]
+        log("screenshot: KPW1 6-frame fb0, stride 768, frame off %d; "
+            "diag=%r" % (off, diag))
+        img = Image.frombytes("L", (w, h), bytes(buf))
+        layout = "758x1024 stride 768 off %d" % off
     else:
         return {"action": "screenshot", "ok": False,
                 "error": "cannot read fb geometry",
@@ -2994,7 +3048,8 @@ def _screenshot():
     return {"action": "screenshot", "ok": True,
             "bytes": len(png), "sha256": sha[:12],
             "url": "http://149.118.42.190:8080/f1/screenshot.png",
-            "fb": "%sx%sx%s" % (w, h, bpp if bpp is not None else 8)}
+            "fb": "%sx%sx%s" % (w, h, bpp if bpp is not None else 8),
+            "layout": layout}
 
 
 def _read_bytes(path):
