@@ -2887,6 +2887,82 @@ def overlay_battery(src=SS_OUT, dst=ALWAYS_OUT, status=None):
         return False
 
 
+def _read_fb_geometry():
+    """读帧缓冲几何:/sys/class/graphics/fb0 的 xres/yres/bits_per_pixel
+    (+ 虚拟分辨率,供步长对齐)。缺失/非法返回 None。"""
+    def _sysfs_int(name):
+        try:
+            with open(os.path.join(FB_SYSFS_DIR, name)) as f:
+                return int(f.read().strip())
+        except Exception:
+            return None
+    w = _sysfs_int("xres")
+    h = _sysfs_int("yres")
+    bpp = _sysfs_int("bits_per_pixel")
+    vw = _sysfs_int("xres_virtual") or w
+    vh = _sysfs_int("yres_virtual") or h
+    if not w or not h or not bpp:
+        return None
+    return {"w": w, "h": h, "bpp": bpp, "vw": vw, "vh": vh}
+
+
+def _screenshot():
+    """截图并上报:读 /dev/fb0 -> 灰度 PNG(转横屏观看方向) -> POST 到
+    Oracle /api/screenshot。指令在每轮开始时执行,屏上是上一轮的稳定
+    画面(不是刷新中途)。返回结果进 last_command.json,下轮遥测带回。
+
+    只认 8bit 灰度帧缓冲(KPW1 实测):bpp 不对或字节数对不上几何直接
+    报错并把 sysfs 数值带回,绝不上传一张错位/花屏的图。"""
+    geo = _read_fb_geometry()
+    if geo is None:
+        return {"action": "screenshot", "ok": False,
+                "error": "cannot read fb geometry"}
+    if geo["bpp"] != 8:
+        return {"action": "screenshot", "ok": False,
+                "error": "unsupported bpp %s (want 8)" % geo["bpp"],
+                "fb": "%sx%sx%s" % (geo["w"], geo["h"], geo["bpp"])}
+    try:
+        with open(FB0_PATH, "rb") as f:
+            raw = f.read()
+    except Exception as exc:
+        return {"action": "screenshot", "ok": False,
+                "error": "fb0 read failed: %s" % repr(exc)[:60]}
+    w, h, stride = geo["w"], geo["h"], geo["vw"]
+    if len(raw) == w * h:
+        img = Image.frombytes("L", (w, h), raw)
+    elif len(raw) >= stride * h and stride >= w:
+        # 虚拟宽度带步长填充:逐行取可见宽度,防止整图错位。
+        buf = bytearray()
+        for y in range(h):
+            buf += raw[y * stride:y * stride + w]
+        img = Image.frombytes("L", (w, h), bytes(buf))
+    else:
+        return {"action": "screenshot", "ok": False,
+                "error": "fb0 size %d != %dx%d" % (len(raw), w, h),
+                "fb": "%sx%sx%s" % (w, h, geo["bpp"])}
+    # 转回横屏观看方向(与 overlay_battery 的横版处理同向),再存 PNG。
+    img = img.rotate(90, expand=True)
+    try:
+        img.save(SCREENSHOT_TMP, format="PNG", optimize=True)
+        with open(SCREENSHOT_TMP, "rb") as f:
+            png = f.read()
+    except Exception as exc:
+        return {"action": "screenshot", "ok": False,
+                "error": "png save failed: %s" % repr(exc)[:60]}
+    sha = hashlib.sha256(png).hexdigest()
+    status, body = _http_post_bytes(SCREENSHOT_URL, png, "image/png",
+                                    timeout=SCREENSHOT_UPLOAD_TIMEOUT)
+    if status != 200:
+        return {"action": "screenshot", "ok": False,
+                "error": "upload failed: http %s" % status,
+                "bytes": len(png), "sha256": sha[:12]}
+    log("screenshot uploaded: %d bytes sha %s" % (len(png), sha[:12]))
+    return {"action": "screenshot", "ok": True,
+            "bytes": len(png), "sha256": sha[:12],
+            "url": "http://149.118.42.190:8080/f1/screenshot.png",
+            "fb": "%sx%sx%s" % (w, h, geo["bpp"])}
+
+
 def _read_bytes(path):
     """整读文件字节;缺失/异常返回 None(always_cycle 比对成图是否变化用)。"""
     try:
@@ -3006,7 +3082,15 @@ def current_ip():
 
 TELEMETRY_URL = "http://149.118.42.190:8080/api/telemetry"
 LOG_URL = "http://149.118.42.190:8080/api/log"
+SCREENSHOT_URL = "http://149.118.42.190:8080/api/screenshot"
 COMMAND_URL = "http://149.118.42.190:8080/f1/command.json"
+# 截图(Ken 2026-11-30):读 /dev/fb0 原始帧缓冲,转 PNG 上报到 Oracle。
+# KPW1 帧缓冲是 758x1024 8bit 灰度(见 _read_fb_geometry 的 sysfs 校验);
+# 上传件转回横屏观看方向(与 overlay_battery 的横版处理同向)。
+FB0_PATH = "/dev/fb0"
+FB_SYSFS_DIR = "/sys/class/graphics/fb0"
+SCREENSHOT_TMP = "/tmp/f1dash-screenshot.png"
+SCREENSHOT_UPLOAD_TIMEOUT = 120
 SELF_UPDATE_MANIFEST_URL = "http://149.118.42.190:8080/f1/f1dash-payload.version.json"
 SELF_UPDATE_URL = "http://149.118.42.190:8080/f1/f1dash-payload.py"
 BOOTSTRAP_MANIFEST_URL = "http://149.118.42.190:8080/f1/f1dash.version.json"
@@ -3153,6 +3237,19 @@ def _sha256_file(path):
         return h.hexdigest()
     except Exception:
         return None
+
+
+def _http_post_bytes(url, data, content_type, timeout=30):
+    """POST 原始字节(截图 PNG 用);返回 (status, body_bytes),失败返回 (None, None)。"""
+    try:
+        headers = {"User-Agent": "f1dash-telemetry/1.0",
+                   "Content-Type": content_type}
+        req = urllib.request.Request(url, data=data, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except Exception as exc:
+        log("http post bytes %s failed: %r" % (url, repr(exc)[:80]))
+        return None, None
 
 
 def _http_json(url, payload=None, timeout=15):
@@ -3531,6 +3628,8 @@ def _execute_command(cmd):
             return result  # 成功时上面已 exec,到不了这里;仅作兜底
         if action in ("upload_log", "fetch_log"):
             return _upload_log()
+        if action == "screenshot":
+            return _screenshot()
         if action == "reboot":
             if cmd.get("confirm") is not True:
                 return {"action": action, "ok": False, "error": "confirm=true required"}

@@ -14,12 +14,17 @@ POST 服务日志尾到 /api/log,本服务只追加一行 JSON 到
 一次。service.log 按设计不含任何凭据(Kindle 端上传前还会脱敏+截断),
 这里仍只收固定字段的 JSON,不执行客户端内容。
 
+截图:Kindle 收到 screenshot 指令时读 /dev/fb0 转 PNG,POST 原始字节到
+/api/screenshot,本服务校验 PNG 魔数后原子写 /opt/f1dash/out/screenshot.png
+(最新一张胜出,nginx /f1/ 静态服务可直接看)。PNG 约 40-60KB,上限 512KB。
+
 安全说明(v1):与 latest.png 同等公开暴露(无鉴权)。只收固定字段的 JSON
 (dict、<=64KB),不执行任何客户端提供的内容,不把客户端给的路径当文件
 用,写死三个输出路径。若以后要收紧,给 /api/ 加 token 再收。
 部署见 cloud/deploy.sh(新增 telemetry 服务 + nginx /api/ 代理)。
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -29,7 +34,10 @@ OUT_DIR = os.environ.get("F1DASH_OUT_DIR", "/opt/f1dash/out")
 TELEMETRY_FILE = os.path.join(OUT_DIR, "telemetry.json")
 TELEMETRY_LOG = os.path.join(OUT_DIR, "telemetry.log")
 DIAGNOSTIC_FILE = os.path.join(OUT_DIR, "diagnostic.log")
+SCREENSHOT_FILE = os.path.join(OUT_DIR, "screenshot.png")
 MAX_BODY = 64 * 1024
+MAX_SCREENSHOT_BODY = 512 * 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_LOG_BYTES = 200 * 1024
 KEEP_LOG_LINES = 500
 KEEP_DIAGNOSTIC_LINES = 200
@@ -89,6 +97,21 @@ def _latest_diagnostic():
         return None
 
 
+def _store_screenshot(data):
+    """存截图 PNG:校验魔数后原子写 screenshot.png;失败抛异常。
+
+    只认 PNG(魔数 8 字节),大小 <=512KB;路径写死,不用客户端给的任何值。"""
+    if not data or not data.startswith(PNG_MAGIC):
+        raise ValueError("not a PNG")
+    os.makedirs(OUT_DIR, exist_ok=True)
+    tmp = SCREENSHOT_FILE + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, SCREENSHOT_FILE)
+    return {"ok": True, "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()[:12]}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -137,6 +160,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
+        if self.path == "/api/screenshot":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self._send_json(400, {"ok": False, "error": "bad Content-Length"})
+            if length <= 0 or length > MAX_SCREENSHOT_BODY:
+                return self._send_json(413, {"ok": False, "error": "body too large"})
+            try:
+                data = self.rfile.read(length)
+            except Exception:
+                return self._send_json(400, {"ok": False, "error": "read failed"})
+            try:
+                return self._send_json(200, _store_screenshot(data))
+            except ValueError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                return self._send_json(500, {"ok": False, "error": repr(exc)[:80]})
         if self.path == "/api/telemetry":
             payload, err, err_obj = self._read_json_body()
             if err:

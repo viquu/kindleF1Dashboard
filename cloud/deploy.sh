@@ -87,7 +87,10 @@ rsync -q -e "$RSYNC_SSH" cloud/telemetry_server.py "$HOST:$DIR/telemetry_server.
 rsync -q -e "$RSYNC_SSH" cloud/systemd/f1dash-telemetry.service "$HOST:/tmp/"
 $SSH "$HOST" "sudo mv /tmp/f1dash-telemetry.service /etc/systemd/system/ && \
   sudo systemctl daemon-reload && \
-  sudo systemctl enable --now f1dash-telemetry.service"
+  sudo systemctl enable --now f1dash-telemetry.service && \
+  sudo systemctl restart f1dash-telemetry.service"
+# restart 是必需的:enable --now 只在未运行时启动,已运行的旧进程不会
+# 重载新代码(2026-11-30 截图端点就靠这次重启生效)。
 # nginx 配置已含 /api/ 代理(上面已同步并 reload);下面只做一次配置校验
 $SSH "$HOST" "sudo nginx -t"
 
