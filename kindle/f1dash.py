@@ -1044,7 +1044,14 @@ def read_briefing(path):
                 "date": "2026-11-21", "note": "中证500周跌7.11%"},
      "close": {"510500": {"price": 6.053, "chg": -3.71, "date": "11-20"},
                "grid_note": "中证500草稿待定·周一开盘确认"},
-     "tonight": "F1 Verstappen夺冠已结算 · 巴萨21:00开球"}
+     "tonight": "F1 Verstappen夺冠已结算 · 巴萨21:00开球",
+     "barca": {"opponent": "Celta Vigo", "venue": "vs",
+               "when": "Dec 06 04:00", "next_date": "2026-12-05",
+               "rank": "1st", "points": 42,
+               "last_opponent": "Atlético", "last_venue": "vs",
+               "last_score": "2-1", "last_result": "W",
+               "last_when": "Dec 03 04:30"}  # 与 get_barca() 同形;
+     # Muse VM 上 15:35/05:30 两次刷新(ESPN 从 Oracle 403),渲染优先用它
     """
     return _read_json_file(path) if path else {}
 
@@ -1096,6 +1103,14 @@ def get_briefing_data(headlines_path=None, briefing_path=None, now=None):
         out["err"] = None
     out["headlines"] = read_headlines(headlines_path)
     out["briefing"] = read_briefing(briefing_path)
+    # briefing.json 的 barca 优先:15:35 收盘同步和 05:30 晨报推送在
+    # Muse VM 上拉 ESPN(Muse VM 能通,Oracle 机房 IP 被 ESPN 403 拦),
+    # 每天两次把下场/上场写进 briefing.json 的 "barca" 字段;没有才
+    # 回退 ESPN 缓存(403 时缓存会一直停在旧下场,见 2026-12-03 马竞)。
+    # 按 key 合并:briefing 缺的字段用 ESPN 缓存补,不丢数据。
+    _brb = (out["briefing"] or {}).get("barca")
+    if isinstance(_brb, dict) and _brb:
+        out["barca"] = {**(out.get("barca") or {}), **_brb}
     out["now_bj"] = _beijing_now(now)
     return out
 
@@ -1808,6 +1823,19 @@ def _weather_lines(day):
     return lines
 
 
+def _tomorrow_label(day):
+    """明日标注:'明日 12月4日';旧缓存无 date 时只写'明日'。"""
+    if not day:
+        return None
+    d = day.get("date")
+    if d:
+        try:
+            return "明日 %d月%d日" % (int(d[5:7]), int(d[8:10]))
+        except Exception:
+            pass
+    return "明日"
+
+
 def _wx_kind(code):
     """WMO 天气码 → 图标种类(晴/多云/阴/雾/雨/雪/雷);未知码按阴处理。"""
     if code == 0:
@@ -2021,15 +2049,41 @@ def _barca_box_lines(data):
     if last:
         lines.append(last)
     if b.get("opponent"):
-        # 批准版式写 "vs Deportivo"(主客场不进小盒,周末屏比赛行保留 venue)
-        when = (_cn_date(b["next_date"]) if b.get("next_date")
-                else _cn_when(b.get("when")))
+        # 下场日期用北京 when(UTC next_date 晚场会早一天,见 _barca_next_cn);
+        # 小盒窄,只要日期不要时间(带时间会被截成 "11月29…")。
+        when = _cn_when(b.get("when")) or (
+            _cn_date(b["next_date"]) if b.get("next_date") else "")
         lines.append("下场 vs %s %s" % (_opponent_cn(b["opponent"]),
                                         when or ""))
     if b.get("rank") and b.get("points") is not None:
         rank = re.sub(r"(st|nd|rd|th)$", "", str(b["rank"]))
         lines.append("联赛第%s • %d 分" % (rank, b["points"]))
     return lines or ["巴萨数据暂无更新"]
+
+
+def _barca_next_cn(b):
+    """巴萨下场日期时间:北京 when 'Dec 06 04:00' → '12月6日 04:00';
+    缺时间只给日期,都没则返回 None。注意 next_date 是事件 UTC 日期,
+    晚场(21:00 CET)北京时间是次日 04:00,用它会早一天,必须用 when;
+    when 缺失才回退 next_date。"""
+    when = (b or {}).get("when") or ""
+    date = _cn_when(when)
+    if not date and (b or {}).get("next_date"):
+        date = _cn_date(b["next_date"])
+    if not date:
+        return None
+    hhmm = when[-5:] if len(when) >= 5 and when[-3] == ":" else ""
+    return ("%s %s" % (date, hhmm)).strip()
+
+
+def _evening_close_barca_line(b):
+    """晚报收盘区巴萨行:'巴萨下场 12月6日 04:00 塞尔塔';缺下场/时间
+    返回 None。从不写'今晚'——下场日期由数据决定,过期数据也不会谎
+    称今晚有比赛(2026-12-03 晚报曾把凌晨结束的马竞写成'今晚')。"""
+    nxt = _barca_next_cn(b)
+    if not (b or {}).get("opponent") or not nxt:
+        return None
+    return "巴萨下场 %s %s" % (nxt, _opponent_cn(b["opponent"]))
 
 
 def _draw_morning(d, data, font, text, cjk, ctext):
@@ -2123,6 +2177,12 @@ def _draw_evening(d, data, font, text, cjk, ctext):
     day_after = days[2] if len(days) > 2 else None
     if tomorrow:
         text(22, 85, "%d°–%d°" % (tomorrow["low"], tomorrow["high"]), font(True, 51))
+        _tl = _tomorrow_label(tomorrow)
+        if _tl:
+            # 大字块就是明日天气:在温度下方标日期,不要只在下面标后天
+            # (2026-12-03 Ken:只看到"后天 12月5日",以为预报是后天的)。
+            # y=142 在温度墨迹下方、图标左缘(x=145)之外,不重叠。
+            ctext(22, 142, _tl, 17, bold=True)
         _draw_weather_icon(d, 145, 125, 315, 275, tomorrow.get("code"))
         ctext(230, 268, _wx_cn(tomorrow), 25, bold=True, anchor="ma")
         for i, line in enumerate(_weather_lines(tomorrow)):
@@ -2161,9 +2221,9 @@ def _draw_evening(d, data, font, text, cjk, ctext):
     if pm.get("pnl") and pm.get("cash"):
         lines.append("模拟盘 %s · 现金 %s" % (pm["pnl"], pm["cash"]))
     b = data.get("barca") or {}
-    if b.get("opponent") and b.get("when"):
-        lines.append("巴萨今晚 %s %s" % (b["when"],
-                                        _opponent_cn(b["opponent"])))
+    _bl = _evening_close_barca_line(b)
+    if _bl:
+        lines.append(_bl)
     if not lines:
         lines = ["收盘数据待接入", "CLOSE DATA NOT AVAILABLE"]
     y = 139
