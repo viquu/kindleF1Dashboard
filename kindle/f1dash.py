@@ -1057,7 +1057,7 @@ def _beijing_now(now=None):
 def select_briefing_template(now=None):
     """按北京时间 + 星期几选模板(设计稿 §1)。
 
-    工作日 05:50–09:00 晨报;工作日 18:00–23:00 晚报;周五 18:00 起及
+    工作日 05:50–09:00 晨报;工作日 16:30–23:00 晚报;周五 18:00 起及
     周末 07:00–23:00 周末屏;其余时段(白天工作日不在家、深夜)保留原
     仪表盘/海报,不刷床头屏。
     """
@@ -1069,7 +1069,7 @@ def select_briefing_template(now=None):
         return "weekend"
     if 5 * 60 + 50 <= hhmm < 9 * 60:
         return "morning"
-    if 18 * 60 <= hhmm < 23 * 60:
+    if 16 * 60 + 30 <= hhmm < 23 * 60:
         return "evening"
     return "dashboard"
 

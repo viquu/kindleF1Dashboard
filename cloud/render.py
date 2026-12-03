@@ -7,10 +7,10 @@
     render.py   本文件,systemd timer 每 10 分钟调用
     fonts/      Barlow 出图字体 + Noto Sans CJK SC(中文标题/头条,见 deploy.sh)
     out/        latest.png,nginx 服务 http://<host>:8080/f1/latest.png
-                headlines.json(Muse 06:30/18:00 生成,新闻唯一来源,无 RSS 兜底)
+                headlines.json(Muse 05:50/16:20 生成,新闻唯一来源,无 RSS 兜底)
                 briefing.json(Muse 提供的收盘/模拟盘/本周回顾,可选,缺了留占位)
 
-模板选择(北京时间):工作日 05:50–09:00 晨报、18:00–23:00 晚报、
+模板选择(北京时间):工作日 05:50–09:00 晨报、16:30–23:00 晚报、
 周五 18:00 起及周末 07:00–23:00 周末屏;其余时段不渲染,
 保留上一张早晚报/周末屏(2026-11-27 Ken 决定去掉 F1 仪表盘/海报)。
 显式 --morning/--evening/--weekend 覆盖时间选择(调试用);--mock-*
